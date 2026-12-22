@@ -80,6 +80,10 @@ python gui.py
 
 Drag videos or folders onto it, paste your AI key once, press **Start**. Each video shows its own progress; click a finished one to read its text, or press **Show all results**.
 
+- **Retry failed** runs only the videos that failed, for example after your internet dropped.
+- **The list is saved automatically** in `session.json`. Close the window any time: next time your videos are back, and the failed ones are still marked.
+- **Clear session** empties the list. Your videos and finished text files are not deleted.
+
 To build a Windows program, run `build.bat`. It creates `dist/SpeakScript/SpeakScript.exe` (about 400 MB, keep the whole folder together). Its `.env` and `output/` live in that folder. For GPU speed the .exe uses the CUDA libraries from your installed Python (see Speed), or from a `cuda/` folder next to it.
 
 ## Options (`.env`)
@@ -122,7 +126,7 @@ The script finds them on its own. If they are missing, it says so and uses the C
 | `HTTP 404` / model not found           | The provider renamed its model; set `AI_MODEL` in `.env` to a current one              |
 | `HTTP 429`                             | Rate limit on a free key; wait, or add a second provider's key and set `AI_PROVIDER`   |
 | Wrong language detected                | Set `LANGUAGE=hi` (or your language) in `.env`, delete that video's `.txt`, run again    |
-| Some videos failed                     | Just run `python transcribe.py` again: finished videos are skipped, failed ones are retried |
+| Some videos failed                     | In the window, press **Retry failed**. In the terminal, just run `python transcribe.py` again: finished videos are skipped, failed ones are retried |
 | Redo one video                         | Delete its `.txt` from `output/` and run again (or `--force` to redo all)                |
 | Slow                                   | Use a GPU, or `WHISPER_MODEL=small` (less accurate)                                     |
 

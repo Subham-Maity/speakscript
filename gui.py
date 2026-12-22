@@ -4,6 +4,7 @@ Run `python gui.py`, or build the .exe with build.bat. All the real work is in t
 """
 from __future__ import annotations
 
+import json
 import os
 import sys
 
@@ -33,9 +34,14 @@ class Stopped(Exception):
     pass
 
 
+FINISHED = ("done", "already done", "no speech")  # how the status of a finished video starts
+SESSION_FILE = core.ROOT / "session.json"  # the video list, kept between runs
+
+
 class App(TkinterDnD.Tk):
-    def __init__(self) -> None:
+    def __init__(self, session: Path | None = SESSION_FILE) -> None:
         super().__init__()
+        self.session = session
         core.load_dotenv(core.ROOT / ".env")
         self.title("SpeakScript - video to simple English")
         self.geometry("1100x680")
@@ -48,7 +54,9 @@ class App(TkinterDnD.Tk):
         self.worker: threading.Thread | None = None
         self.model = None
 
-        self.output_dir = tk.StringVar(value=core.env("OUTPUT_DIR", str(core.ROOT / "output")))
+        self.running = False  # from Start until the "end" event
+        self.default_output = core.env("OUTPUT_DIR", str(core.ROOT / "output"))
+        self.output_dir = tk.StringVar(value=self.default_output)
         lang = core.env("LANGUAGE", "hi")
         self.language = tk.StringVar(value=next((k for k, v in LANGUAGES.items() if v == lang), "Hindi / Hinglish"))
         current = core.pick_provider()
@@ -60,6 +68,7 @@ class App(TkinterDnD.Tk):
 
         self._build()
         self._key_status()
+        self._load_session()
         self.drop_target_register(DND_FILES)
         self.dnd_bind("<<Drop>>", lambda e: self.add_paths(self.tk.splitlist(e.data)))
         self.protocol("WM_DELETE_WINDOW", self.close)
@@ -97,6 +106,13 @@ class App(TkinterDnD.Tk):
         ttk.Button(opts, text="Change...", command=self.choose_output).pack(side="right", padx=4)
         ttk.Label(opts, textvariable=self.output_dir, foreground="#666").pack(side="right", padx=6)
 
+        session = ttk.Frame(self, padding=(10, 8, 10, 0))
+        session.pack(fill="x")
+        self.session_label = ttk.Label(session, text="")
+        self.session_label.pack(side="left")
+        self.clear_button = ttk.Button(session, text="Clear session", command=self.clear)
+        self.clear_button.pack(side="right")
+
         panes = ttk.PanedWindow(self, orient="horizontal")
         panes.pack(fill="both", expand=True, padx=10, pady=8)
 
@@ -120,7 +136,6 @@ class App(TkinterDnD.Tk):
         buttons.pack(fill="x")
         ttk.Button(buttons, text="Add videos...", command=self.browse).pack(side="left")
         ttk.Button(buttons, text="Remove", command=self.remove_selected).pack(side="left", padx=4)
-        ttk.Button(buttons, text="Clear", command=self.clear).pack(side="left")
 
         right = ttk.Frame(panes)
         panes.add(right, weight=1)
@@ -139,24 +154,78 @@ class App(TkinterDnD.Tk):
         self.text.pack(side="left", fill="both", expand=True)
 
         bottom = ttk.Frame(self, padding=(10, 0, 10, 10))
-        bottom.pack(fill="x")
+        bottom.pack(side="bottom", fill="x", before=panes)  # packed first, so a small window never squeezes it
         self.start_button = ttk.Button(bottom, text="Start", style="Start.TButton", command=self.start)
         self.start_button.pack(side="left")
         self.stop_button = ttk.Button(bottom, text="Stop", command=self.stop, state="disabled")
         self.stop_button.pack(side="left", padx=6)
+        self.retry_button = ttk.Button(bottom, text="Retry failed", command=self.retry_failed, state="disabled")
+        self.retry_button.pack(side="left")
         self.progress = ttk.Progressbar(bottom, maximum=100)
         self.progress.pack(side="left", fill="x", expand=True, padx=6)
         self.status = ttk.Label(bottom, text="Ready", width=46)
         self.status.pack(side="left")
 
+    # ------------------------------------------------------------------ session
+
+    def failed_rows(self) -> list[str]:
+        return [row for row in self.files if self.tree.set(row, "status").startswith("FAILED")]
+
+    def _load_session(self) -> None:
+        """Bring back the list from last time. Half-finished videos go back to waiting."""
+        try:
+            data = json.loads(self.session.read_text(encoding="utf-8")) if self.session else {}
+            videos = [(str(v["path"]), str(v["status"])) for v in data.get("videos", [])]
+            folder = str(data.get("output") or "")
+        except FileNotFoundError:
+            videos, folder = [], ""
+        except (OSError, ValueError, KeyError, TypeError, AttributeError):
+            self.session.replace(self.session.with_suffix(".bad.json"))  # unreadable: keep it, start empty
+            videos, folder = [], ""
+        if folder:
+            self.output_dir.set(folder)
+        self.add_paths([path for path, _ in videos], restoring=True)
+        saved = dict(videos)
+        for row, video in self.files.items():
+            if saved.get(str(video), "").startswith(("FAILED", "no speech")):
+                self.tree.set(row, "status", saved[str(video)])
+        self._session_changed()
+
+    def _session_changed(self) -> None:
+        """Save the list and refresh the counts. Called whenever a video is added, removed or finished."""
+        failed, done = len(self.failed_rows()), 0
+        videos = []
+        for row, video in self.files.items():
+            status = self.tree.set(row, "status")
+            done += status.startswith(FINISHED)
+            videos.append({"path": str(video), "status": status})
+        left = len(videos) - done - failed
+        self.session_label.config(
+            text=f"Session: {len(videos)} videos, {done} done, {failed} failed, {left} left (saved automatically)"
+            if videos else "Session: empty")
+        idle = not self.running
+        self.clear_button.config(state="normal" if idle and videos else "disabled")
+        self.retry_button.config(text=f"Retry failed ({failed})" if failed else "Retry failed",
+                                 state="normal" if idle and failed else "disabled")
+        if not self.session:
+            return
+        folder = self.output_dir.get()
+        data = {"output": "" if folder == self.default_output else folder, "videos": videos}
+        temp = self.session.with_suffix(".tmp")
+        try:
+            temp.write_text(json.dumps(data, ensure_ascii=False, indent=1), encoding="utf-8")
+            temp.replace(self.session)  # swap in one step, so a crash never leaves half a file
+        except OSError as e:
+            self.status.config(text=f"Could not save the session: {e}")
+
     # ------------------------------------------------------------------ files
 
-    def add_paths(self, paths) -> None:
+    def add_paths(self, paths, restoring: bool = False) -> None:
         have = {v.stem.lower() for v in self.files.values()}
         ignored = 0
         for raw in paths:
             path = Path(raw)
-            found = sorted(path.iterdir()) if path.is_dir() else [path]
+            found = sorted(path.iterdir()) if path.is_dir() and not restoring else [path]
             for video in found:
                 if video.suffix.lower() not in core.VIDEO_EXTS or video.stem.lower() in have:
                     ignored += 1
@@ -169,7 +238,10 @@ class App(TkinterDnD.Tk):
                     self.results[row] = done
                     self.tree.set(row, "status", "already done")
         note = f" ({ignored} ignored: not a video or same name)" if ignored else ""
+        if restoring:
+            return
         self.status.config(text=f"{len(self.files)} videos{note}")
+        self._session_changed()
 
     def browse(self) -> None:
         kinds = " ".join(f"*{e}" for e in sorted(core.VIDEO_EXTS))
@@ -182,14 +254,22 @@ class App(TkinterDnD.Tk):
             self.tree.delete(row)
             self.files.pop(row, None)
             self.results.pop(row, None)
+        self._session_changed()
 
     def clear(self) -> None:
         if self.busy():
+            return
+        if any(not self.tree.set(row, "status").startswith(FINISHED) for row in self.files) and not messagebox.askyesno(
+                "SpeakScript", "Some videos are not done yet. Clear the list anyway?\n\n"
+                               "Your videos and finished text files are not deleted."):
             return
         self.tree.delete(*self.tree.get_children())
         self.files.clear()
         self.results.clear()
         self.set_text("Text (click a finished video)", "")
+        self.progress["value"] = 0
+        self.status.config(text="Ready")
+        self._session_changed()
 
     def _main_txt(self, video: Path) -> Path:
         suffix = ".txt" if core.pick_provider() else ".original.txt"
@@ -225,6 +305,7 @@ class App(TkinterDnD.Tk):
         folder = filedialog.askdirectory(title="Save text files to")
         if folder:
             self.output_dir.set(str(Path(folder)))
+            self._session_changed()
 
     def open_output(self) -> None:
         folder = Path(self.output_dir.get())
@@ -261,9 +342,13 @@ class App(TkinterDnD.Tk):
     # ------------------------------------------------------------------ running
 
     def busy(self) -> bool:
-        return self.worker is not None and self.worker.is_alive()
+        return self.running
 
-    def start(self) -> None:
+    def retry_failed(self) -> None:
+        self.start(self.failed_rows())
+
+    def start(self, rows: list[str] | None = None) -> None:
+        """Run every video in the list, or only `rows`."""
         if self.busy():
             return
         if self.api_key.get().strip():
@@ -282,10 +367,13 @@ class App(TkinterDnD.Tk):
             "output": Path(self.output_dir.get()),
             "extras": {"hinglish"} if self.hinglish.get() else set(),
             "timestamps": self.timestamps.get(),
-            "redo": self.redo.get(),
-            "videos": list(self.files.items()),
+            # A failed video may have left a text file behind, so it is always done again.
+            "redo": set(self.files) if self.redo.get() else set(self.failed_rows()),
+            "videos": [(row, self.files[row]) for row in (self.files if rows is None else rows)],
         }
         self.stop_flag.clear()
+        self.running = True
+        self._session_changed()
         self.start_button.config(state="disabled")
         self.stop_button.config(state="normal")
         self.progress["value"] = 0
@@ -325,7 +413,7 @@ class App(TkinterDnD.Tk):
                 if self.stop_flag.is_set():
                     break
                 main_txt = output / f"{video.stem}.txt"
-                if main_txt.exists() and not job["redo"]:
+                if main_txt.exists() and row not in job["redo"]:
                     skipped += 1
                     post(("row", row, "already done", main_txt))
                     continue
@@ -371,6 +459,8 @@ class App(TkinterDnD.Tk):
                     if path:
                         self.results[row] = path
                         self.tree.see(row)
+                    if not re.match(r"\d+%", status):
+                        self._session_changed()
             elif kind == "overall":
                 self.progress["value"], text = data
                 self.status.config(text=text)
@@ -386,18 +476,21 @@ class App(TkinterDnD.Tk):
                     messagebox.showerror("SpeakScript", data[0])
                 self.start_button.config(state="normal")
                 self.stop_button.config(state="disabled")
+                self.running = False
+                self._session_changed()
         self.after(100, self._poll)
 
     def close(self) -> None:
         if self.busy() and not messagebox.askyesno("SpeakScript", "Still working. Close anyway?"):
             return
         self.stop_flag.set()
+        self._session_changed()
         self.destroy()
 
 
 def selftest(video: str, output: str, report: str) -> None:
     """Drive the real window end to end (used to check a build): add, Start, wait, report."""
-    app = App()
+    app = App(session=None)
     app.output_dir.set(output)
     app.redo.set(True)
     app.add_paths([video])

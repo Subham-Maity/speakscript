@@ -9,6 +9,11 @@ source/*
 output/*
 !output/.gitkeep
 
+# The window app's saved video list
+session.json
+session.bad.json
+session.tmp
+
 # Python
 __pycache__/
 *.py[cod]
