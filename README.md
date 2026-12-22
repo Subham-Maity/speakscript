@@ -76,7 +76,7 @@ The first run downloads the speech model (about 1.6 GB) once.
 | ---------------- | ---------------- | ------------------------------------------------------------------------------------ |
 | `WHISPER_MODEL`  | `large-v3-turbo` | Speech model: `large-v3` (most accurate, slow), `medium`, `small`, `base` (fastest)    |
 | `WHISPER_DEVICE` | `auto`           | `auto` uses an NVIDIA GPU when available, otherwise the CPU; or set `cpu` / `cuda`    |
-| `LANGUAGE`       | `auto`           | Spoken language, e.g. `hi`, `en`, `ur`. Set it if auto-detection picks the wrong one  |
+| `LANGUAGE`       | `auto`           | Spoken language, e.g. `hi`, `en`, `ta`. `auto` samples 4 parts of the video and treats Hindi, Urdu and Hinglish as Hindi. Set `en` only for fully English videos |
 | `EXTRA_OUTPUTS`  | (empty)          | Also write `original` (spoken language) and/or `hinglish` (Roman Hindi), e.g. `original,hinglish` |
 | `TIMESTAMPS`     | `false`          | `true` puts `[mm:ss]` before each line                                               |
 | `SOURCE_DIR`, `OUTPUT_DIR` | `./source`, `./output` | Use other folders                                                        |
@@ -109,7 +109,9 @@ The script finds them on its own. If they are missing, it says so and uses the C
 | `HTTP 401` / `HTTP 403`                | The key is wrong or has no credit; check `.env`                                         |
 | `HTTP 404` / model not found           | The provider renamed its model; set `AI_MODEL` in `.env` to a current one              |
 | `HTTP 429`                             | Rate limit on a free key; wait, or add a second provider's key and set `AI_PROVIDER`   |
-| Wrong language detected                | Set `LANGUAGE=hi` (or your language) in `.env`                                          |
+| Wrong language detected                | Set `LANGUAGE=hi` (or your language) in `.env`, delete that video's `.txt`, run again    |
+| Some videos failed                     | Just run `python transcribe.py` again: finished videos are skipped, failed ones are retried |
+| Redo one video                         | Delete its `.txt` from `output/` and run again (or `--force` to redo all)                |
 | Slow                                   | Use a GPU, or `WHISPER_MODEL=small` (less accurate)                                     |
 
 ## License

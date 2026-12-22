@@ -28,7 +28,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent
 VIDEO_EXTS = {".mp4", ".mov", ".mkv", ".avi", ".webm", ".m4v", ".flv", ".wmv", ".mp3", ".wav", ".m4a"}
 SAMPLE_RATE = 16_000
-LINES_PER_REQUEST = 60
+LINES_PER_REQUEST = 40
 
 
 # --------------------------------------------------------------------------- config
@@ -113,8 +113,11 @@ PROMPTS = {
     ),
 }
 FORMAT_RULE = (
-    " The input lines are consecutive parts of ONE video; keep each line's content on its own line. "
-    'Reply with ONLY a JSON object {"lines": [...]} holding exactly one string per input line, in order.'
+    " The input is ONE video split into numbered lines. Read them all for context, then rewrite each "
+    "line on its own: never merge two lines into one, never split or drop a line; a fragment gets a "
+    "fragment. "
+    'Reply with ONLY a JSON object {"lines": [{"i": <same number>, "t": "<text>"}, ...]} '
+    "with exactly one entry for every input number."
 )
 
 
@@ -131,11 +134,13 @@ def _extract_json(text: str) -> dict:
     return json.loads(text[start : end + 1])
 
 
-def ask_ai(provider: Provider, key: str, model: str, task: str, lines: list[str]) -> list[str]:
+def ask_ai(provider: Provider, key: str, model: str, task: str, items: list[tuple[int, str]]) -> dict[int, str]:
+    """Send numbered lines; return {number: text} for every number the model answered."""
     system = PROMPTS[task] + FORMAT_RULE
-    user = json.dumps({"lines": lines}, ensure_ascii=False)
+    user = json.dumps({"lines": [{"i": i, "t": t} for i, t in items]}, ensure_ascii=False)
+    wanted = {i for i, _ in items}
     last_error: Exception | None = None
-    for attempt in range(4):
+    for attempt in range(3):
         try:
             if provider.style == "anthropic":
                 data = _post(
@@ -153,28 +158,47 @@ def ask_ai(provider: Provider, key: str, model: str, task: str, lines: list[str]
                     {"Content-Type": "application/json", "Authorization": f"Bearer {key}"},
                 )
                 text = data["choices"][0]["message"]["content"]
-            out = _extract_json(text)["lines"]
-            if len(out) != len(lines):
-                raise ValueError(f"model returned {len(out)} lines for {len(lines)}")
-            return [str(x).strip() for x in out]
+            got: dict[int, str] = {}
+            for row in _extract_json(text)["lines"]:
+                if isinstance(row, dict) and "i" in row:
+                    i = int(row["i"])
+                    value = str(row.get("t", "")).strip()
+                    if i in wanted and value:
+                        got[i] = value
+            return got
         except urllib.error.HTTPError as e:
             detail = e.read().decode(errors="replace")[:300]
             last_error = RuntimeError(f"HTTP {e.code} from {provider.name}: {detail}")
             if e.code in (400, 401, 403, 404):
                 break  # bad key / model name: retrying will not help
-        except (urllib.error.URLError, TimeoutError, ValueError, KeyError, json.JSONDecodeError) as e:
+        except (urllib.error.URLError, TimeoutError, ValueError, KeyError, TypeError, json.JSONDecodeError) as e:
             last_error = e
         time.sleep(2 * (attempt + 1))
     raise RuntimeError(f"{provider.name} ({model}) failed: {last_error}")
 
 
-def run_ai(provider, key, model, task, lines, on_batch) -> list[str]:
-    out: list[str] = []
-    batches = range(0, len(lines), LINES_PER_REQUEST)
-    for n, i in enumerate(batches, 1):
+def run_ai(provider, key, model, task, lines, on_batch, allow_missing: bool = False) -> list[str]:
+    """Translate/clean all lines. Lines the model drops or merges are re-sent in small groups,
+    then one by one, so a single merged line never fails the whole video."""
+    items = list(enumerate(lines))
+    result: dict[int, str] = {}
+    batches = [items[i : i + LINES_PER_REQUEST] for i in range(0, len(items), LINES_PER_REQUEST)]
+    for n, batch in enumerate(batches, 1):
         on_batch(n, len(batches))
-        out.extend(ask_ai(provider, key, model, task, lines[i : i + LINES_PER_REQUEST]))
-    return out
+        result.update(ask_ai(provider, key, model, task, batch))
+
+    for group_size in (5, 1):
+        missing = [(i, t) for i, t in items if i not in result]
+        if not missing:
+            break
+        on_batch(len(batches), len(batches))
+        for g in range(0, len(missing), group_size):
+            result.update(ask_ai(provider, key, model, task, missing[g : g + group_size]))
+
+    still = [i for i, _ in items if i not in result]
+    if still and not allow_missing:
+        raise RuntimeError(f"{provider.name} gave no answer for {len(still)} of {len(lines)} lines")
+    return [result.get(i, t) for i, t in items]
 
 
 # --------------------------------------------------------------------------- speech step
@@ -275,11 +299,34 @@ def load_whisper(console):
     return WhisperModel(name, device="cpu", compute_type="int8"), f"{name} on CPU"
 
 
+def choose_language(model, audio) -> str:
+    """Pick the spoken language from 4 speech samples spread over the video.
+
+    Whisper's own guess uses only the first piece of audio and is overconfident on Hinglish:
+    it often says "English" and then writes Hindi speech as nonsense English. Treating
+    English speech as Hindi still translates fine, the reverse does not, so when Hindi/Urdu
+    get any real share the video is transcribed as Hindi. Urdu is the same spoken language
+    and is written in Devanagari, which the AI step reads better.
+    """
+    setting = env("LANGUAGE", "auto").lower()
+    if setting != "auto":
+        return setting
+    try:
+        lang, _prob, probs = model.detect_language(audio, vad_filter=True, language_detection_segments=4)
+    except Exception:
+        return "hi"
+    share = dict(probs)
+    indic = share.get("hi", 0.0) + share.get("ur", 0.0)
+    if lang in ("hi", "ur") or (lang == "en" and indic >= 0.05):
+        return "hi"
+    return lang
+
+
 def transcribe(model, audio, on_progress) -> tuple[list[tuple[float, float, str]], str]:
-    language = env("LANGUAGE", "auto").lower()
-    segments, info = model.transcribe(
+    language = choose_language(model, audio)
+    segments, _info = model.transcribe(
         audio,
-        language=None if language == "auto" else language,
+        language=language,
         task="transcribe",
         beam_size=5,
         # Short pieces: Whisper writes at most ~224 tokens per window, and scripts like
@@ -300,7 +347,7 @@ def transcribe(model, audio, on_progress) -> tuple[list[tuple[float, float, str]
             continue  # low-confidence text over music / noise
         lines.append((s.start, min(s.end, duration), text))
     on_progress(duration)
-    return lines, info.language
+    return lines, language
 
 
 # --------------------------------------------------------------------------- output
@@ -420,7 +467,8 @@ def main() -> int:
                     provider, key, ai_model = ai
                     try:
                         original = run_ai(provider, key, ai_model, "clean", original,
-                                          lambda i, k: say(f"fixing spelling ({lang}) {i}/{k}", 72))
+                                          lambda i, k: say(f"fixing spelling ({lang}) {i}/{k}", 72),
+                                          allow_missing=True)
                     except RuntimeError as e:
                         log(f"{video.name}: clean-up failed, using raw transcript: {e}")
                     english = run_ai(provider, key, ai_model, "en", original,
