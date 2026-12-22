@@ -1,0 +1,456 @@
+#!/usr/bin/env python3
+"""Video -> simple English script.
+
+Put videos in ./source, run `python transcribe.py`, get one .txt per video in ./output.
+
+  1. Speech is recognised on your own PC with Whisper (faster-whisper, large-v3-turbo)
+     plus Silero voice detection, so background music and silence are skipped.
+  2. Only the written text is sent to an AI model (whichever key you put in .env),
+     which cleans up mis-heard words and translates it into simple English.
+
+Audio never leaves your computer. See README.md for setup.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.request
+from dataclasses import dataclass
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent
+VIDEO_EXTS = {".mp4", ".mov", ".mkv", ".avi", ".webm", ".m4v", ".flv", ".wmv", ".mp3", ".wav", ".m4a"}
+SAMPLE_RATE = 16_000
+LINES_PER_REQUEST = 60
+
+
+# --------------------------------------------------------------------------- config
+
+
+def load_dotenv(path: Path) -> None:
+    """Minimal .env reader: KEY=value, spaces and quotes allowed. Real env vars win."""
+    if not path.is_file():
+        return
+    for raw in path.read_text(encoding="utf-8-sig").splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        name, value = line.split("=", 1)
+        name = name.strip().removeprefix("export ").strip()
+        value = value.split(" #", 1)[0].strip().strip('"').strip("'")
+        if name and not os.environ.get(name):
+            os.environ[name] = value
+
+
+def env(name: str, default: str = "") -> str:
+    return os.environ.get(name, "").strip() or default
+
+
+@dataclass(frozen=True)
+class Provider:
+    name: str
+    key_var: str
+    default_model: str
+    url: str
+    style: str  # "openai" (chat/completions) or "anthropic" (messages)
+
+
+# Order = preference when several keys are set: cheapest good model first.
+PROVIDERS = [
+    Provider("gemini", "GEMINI_API_KEY", "gemini-2.5-flash-lite",
+             "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions", "openai"),
+    Provider("deepseek", "DEEPSEEK_API_KEY", "deepseek-chat",
+             "https://api.deepseek.com/chat/completions", "openai"),
+    Provider("openai", "OPENAI_API_KEY", "gpt-4.1-mini",
+             "https://api.openai.com/v1/chat/completions", "openai"),
+    Provider("anthropic", "ANTHROPIC_API_KEY", "claude-haiku-5-5",
+             "https://api.anthropic.com/v1/messages", "anthropic"),
+    Provider("groq", "GROQ_API_KEY", "llama-3.3-70b-versatile",
+             "https://api.groq.com/openai/v1/chat/completions", "openai"),
+    Provider("openrouter", "OPENROUTER_API_KEY", "deepseek/deepseek-chat",
+             "https://openrouter.ai/api/v1/chat/completions", "openai"),
+]
+
+
+def pick_provider() -> tuple[Provider, str, str] | None:
+    """Return (provider, api_key, model) from .env, or None when no key is set."""
+    wanted = env("AI_PROVIDER").lower()
+    for p in PROVIDERS:
+        if wanted and p.name != wanted:
+            continue
+        key = env(p.key_var)
+        if key:
+            return p, key, env("AI_MODEL", p.default_model)
+    return None
+
+
+# --------------------------------------------------------------------------- AI text step
+
+PROMPTS = {
+    "clean": (
+        "You proof-read a speech-to-text transcript. Fix words the recogniser mis-heard or misspelled, "
+        "using the surrounding lines for context, and add correct punctuation. Keep the original "
+        "language and script; English words the speaker used stay in English letters. "
+        "Do NOT translate, summarise, reorder or add anything."
+    ),
+    "en": (
+        "Translate this speech transcript into clear, simple, natural English that anyone can read. "
+        "It comes from speech recognition, so use the surrounding lines to fix mis-heard words. "
+        "Keep every idea, add nothing, keep the speaker's point of view. If a line is already English, "
+        "just tidy it."
+    ),
+    "hinglish": (
+        "Rewrite this Hindi transcript in Hinglish: the SAME words written in Roman (English) letters "
+        "the way people type on WhatsApp, e.g. 'Aap kaise ho, aaj hum baat karenge'. Do NOT translate; "
+        "English words stay English."
+    ),
+}
+FORMAT_RULE = (
+    " The input lines are consecutive parts of ONE video; keep each line's content on its own line. "
+    'Reply with ONLY a JSON object {"lines": [...]} holding exactly one string per input line, in order.'
+)
+
+
+def _post(url: str, body: dict, headers: dict, timeout: int = 180) -> dict:
+    req = urllib.request.Request(url, data=json.dumps(body).encode(), headers=headers)
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        return json.load(r)
+
+
+def _extract_json(text: str) -> dict:
+    text = text.strip()
+    text = re.sub(r"^```(?:json)?\s*|\s*```$", "", text)
+    start, end = text.find("{"), text.rfind("}")
+    return json.loads(text[start : end + 1])
+
+
+def ask_ai(provider: Provider, key: str, model: str, task: str, lines: list[str]) -> list[str]:
+    system = PROMPTS[task] + FORMAT_RULE
+    user = json.dumps({"lines": lines}, ensure_ascii=False)
+    last_error: Exception | None = None
+    for attempt in range(4):
+        try:
+            if provider.style == "anthropic":
+                data = _post(
+                    provider.url,
+                    {"model": model, "max_tokens": 8192, "temperature": 0.2, "system": system,
+                     "messages": [{"role": "user", "content": user}]},
+                    {"Content-Type": "application/json", "x-api-key": key, "anthropic-version": "2023-06-01"},
+                )
+                text = "".join(b.get("text", "") for b in data.get("content", []))
+            else:
+                data = _post(
+                    provider.url,
+                    {"model": model, "temperature": 0.2,
+                     "messages": [{"role": "system", "content": system}, {"role": "user", "content": user}]},
+                    {"Content-Type": "application/json", "Authorization": f"Bearer {key}"},
+                )
+                text = data["choices"][0]["message"]["content"]
+            out = _extract_json(text)["lines"]
+            if len(out) != len(lines):
+                raise ValueError(f"model returned {len(out)} lines for {len(lines)}")
+            return [str(x).strip() for x in out]
+        except urllib.error.HTTPError as e:
+            detail = e.read().decode(errors="replace")[:300]
+            last_error = RuntimeError(f"HTTP {e.code} from {provider.name}: {detail}")
+            if e.code in (400, 401, 403, 404):
+                break  # bad key / model name: retrying will not help
+        except (urllib.error.URLError, TimeoutError, ValueError, KeyError, json.JSONDecodeError) as e:
+            last_error = e
+        time.sleep(2 * (attempt + 1))
+    raise RuntimeError(f"{provider.name} ({model}) failed: {last_error}")
+
+
+def run_ai(provider, key, model, task, lines, on_batch) -> list[str]:
+    out: list[str] = []
+    batches = range(0, len(lines), LINES_PER_REQUEST)
+    for n, i in enumerate(batches, 1):
+        on_batch(n, len(batches))
+        out.extend(ask_ai(provider, key, model, task, lines[i : i + LINES_PER_REQUEST]))
+    return out
+
+
+# --------------------------------------------------------------------------- speech step
+
+
+def ffmpeg_exe() -> str:
+    found = shutil.which("ffmpeg")
+    if found:
+        return found
+    try:
+        import imageio_ffmpeg  # bundled ffmpeg from requirements.txt
+
+        return imageio_ffmpeg.get_ffmpeg_exe()
+    except ImportError:
+        sys.exit("ffmpeg not found. Run: pip install -r requirements.txt")
+
+
+def load_audio(video: Path):
+    import numpy as np
+
+    proc = subprocess.run(
+        [ffmpeg_exe(), "-nostdin", "-loglevel", "error", "-i", str(video),
+         "-vn", "-ac", "1", "-ar", str(SAMPLE_RATE), "-f", "s16le", "-"],
+        capture_output=True,
+        check=False,
+    )
+    if proc.returncode != 0:
+        raise RuntimeError(f"could not read audio: {proc.stderr.decode(errors='replace')[-300:]}")
+    return np.frombuffer(proc.stdout, dtype=np.int16).astype(np.float32) / 32768.0
+
+
+def cuda_libraries_ok() -> bool:
+    """faster-whisper on GPU needs cuBLAS 12 and cuDNN 9. If they are missing it can hang
+    instead of failing, so check that they load before trying the GPU at all."""
+    import ctypes
+
+    # Libraries installed with `pip install nvidia-cublas-cu12 nvidia-cudnn-cu12` live inside
+    # site-packages; make them findable.
+    try:
+        import nvidia  # namespace package from those pip wheels
+
+        for base in nvidia.__path__:
+            for lib_dir in list(Path(base).glob("*/bin")) + list(Path(base).glob("*/lib")):
+                os.environ["PATH"] = str(lib_dir) + os.pathsep + os.environ.get("PATH", "")
+                if hasattr(os, "add_dll_directory"):
+                    os.add_dll_directory(str(lib_dir))
+    except ImportError:
+        pass
+
+    if sys.platform == "win32":
+        names = [["cublas64_12.dll"], ["cudnn_ops64_9.dll", "cudnn64_9.dll"]]
+        loader = ctypes.WinDLL
+    else:
+        names = [["libcublas.so.12"], ["libcudnn_ops.so.9", "libcudnn.so.9"]]
+        loader = ctypes.CDLL
+    for options in names:
+        for lib in options:
+            try:
+                loader(lib)
+                break
+            except OSError:
+                continue
+        else:
+            return False
+    return True
+
+
+def load_whisper(console):
+    from faster_whisper import WhisperModel
+
+    name = env("WHISPER_MODEL", "large-v3-turbo")
+    device = env("WHISPER_DEVICE", "auto").lower()
+    if device == "auto":
+        try:
+            import ctranslate2
+
+            device = "cuda" if ctranslate2.get_cuda_device_count() > 0 else "cpu"
+        except Exception:
+            device = "cpu"
+        if device == "cuda" and not cuda_libraries_ok():
+            console.print("[yellow]NVIDIA GPU found, but CUDA 12 / cuDNN 9 libraries are not installed: "
+                          "using CPU (see README > Speed to enable the GPU).[/]")
+            device = "cpu"
+    if device == "cuda":
+        # float16 needs a newer GPU; older cards (e.g. GTX 10xx) still run int8 fast.
+        error = ""
+        import numpy as np
+
+        for compute in ("float16", "int8_float32", "int8"):
+            try:
+                model = WhisperModel(name, device="cuda", compute_type=compute)
+                # Loading can succeed while CUDA libraries are missing; a 1 s test run proves it works.
+                list(model.transcribe(np.zeros(SAMPLE_RATE, dtype=np.float32), language="en")[0])
+                return model, f"{name} on GPU ({compute})"
+            except Exception as e:  # missing CUDA/cuDNN libraries, too little VRAM, ...
+                error = str(e)
+        console.print(f"[yellow]GPU not usable ({error[:120]}), using CPU instead.[/]")
+    return WhisperModel(name, device="cpu", compute_type="int8"), f"{name} on CPU"
+
+
+def transcribe(model, audio, on_progress) -> tuple[list[tuple[float, float, str]], str]:
+    language = env("LANGUAGE", "auto").lower()
+    segments, info = model.transcribe(
+        audio,
+        language=None if language == "auto" else language,
+        task="transcribe",
+        beam_size=5,
+        # Short pieces: Whisper writes at most ~224 tokens per window, and scripts like
+        # Devanagari are token-heavy, so long pieces get cut off mid-sentence.
+        vad_filter=True,
+        vad_parameters={"min_silence_duration_ms": 300, "max_speech_duration_s": 12, "speech_pad_ms": 200},
+        chunk_length=15,
+        condition_on_previous_text=False,
+    )
+    duration = len(audio) / SAMPLE_RATE
+    lines = []
+    for s in segments:
+        on_progress(min(s.end, duration))
+        text = s.text.strip()
+        if not text or s.start >= duration - 0.3:
+            continue  # text invented after the audio ends
+        if s.avg_logprob < -1.2 or (s.no_speech_prob > 0.6 and s.avg_logprob < -0.8):
+            continue  # low-confidence text over music / noise
+        lines.append((s.start, min(s.end, duration), text))
+    on_progress(duration)
+    return lines, info.language
+
+
+# --------------------------------------------------------------------------- output
+
+
+def stamp(sec: float) -> str:
+    m, s = divmod(int(sec), 60)
+    h, m = divmod(m, 60)
+    return f"[{h:d}:{m:02d}:{s:02d}]" if h else f"[{m:02d}:{s:02d}]"
+
+
+def write_txt(path: Path, times, texts: list[str], timestamps: bool) -> None:
+    if timestamps:
+        body = "\n".join(f"{stamp(t[0])} {x}" for t, x in zip(times, texts))
+    else:
+        body = " ".join(x for x in texts if x)
+    path.write_text(body.strip() + "\n", encoding="utf-8")
+
+
+# --------------------------------------------------------------------------- main
+
+
+def main() -> int:
+    load_dotenv(ROOT / ".env")
+
+    ap = argparse.ArgumentParser(description="Turn every video in ./source into a simple English .txt in ./output")
+    ap.add_argument("--source", default=env("SOURCE_DIR", str(ROOT / "source")), help="folder with videos")
+    ap.add_argument("--output", default=env("OUTPUT_DIR", str(ROOT / "output")), help="folder for .txt files")
+    ap.add_argument("--force", action="store_true", help="redo videos that already have a .txt")
+    args = ap.parse_args()
+
+    from rich.console import Console
+    from rich.panel import Panel
+    from rich.progress import BarColumn, Progress, SpinnerColumn, TextColumn, TimeElapsedColumn
+
+    console = Console()
+    source, output = Path(args.source).resolve(), Path(args.output).resolve()
+    output.mkdir(parents=True, exist_ok=True)
+    log_path = output / "transcribe_log.txt"
+
+    def log(msg: str) -> None:
+        with log_path.open("a", encoding="utf-8") as f:
+            f.write(f"[{time.strftime('%Y-%m-%d %H:%M:%S')}] {msg}\n")
+
+    videos = sorted(p for p in source.glob("*") if p.suffix.lower() in VIDEO_EXTS) if source.is_dir() else []
+    if not videos:
+        console.print(f"[red]No videos found in[/] {source}\nPut .mp4 (or .mov/.mkv/...) files there and run again.")
+        return 1
+
+    extras = {x.strip().lower() for x in env("EXTRA_OUTPUTS").split(",") if x.strip()}
+    timestamps = env("TIMESTAMPS", "false").lower() in ("1", "true", "yes", "on")
+    ai = pick_provider()
+
+    console.print(Panel.fit(
+        f"[bold]Video -> simple English script[/]\n"
+        f"Videos:      {len(videos)} in {source}\n"
+        f"Output:      {output}\n"
+        f"AI model:    {f'{ai[0].name} / {ai[2]}' if ai else '[red]none (no API key in .env)[/]'}\n"
+        f"Extras:      {', '.join(sorted(extras)) or 'none'}   Timestamps: {'on' if timestamps else 'off'}",
+        border_style="cyan",
+    ))
+    if not ai:
+        console.print("[yellow]No AI key found, so English is not possible. Writing the original-language "
+                      "transcript (<name>.original.txt) only. Add a key to .env (see .env.example).[/]")
+
+    with console.status("Loading speech model (first run downloads ~1.6 GB)..."):
+        model, model_label = load_whisper(console)
+    console.print(f"Speech model: [bold]{model_label}[/]\n")
+    log(f"start: {len(videos)} videos, speech={model_label}, ai={ai[0].name + '/' + ai[2] if ai else 'none'}")
+
+    done = skipped = failed = 0
+    started_all = time.time()
+    progress = Progress(
+        SpinnerColumn(),
+        TextColumn("{task.description}", markup=True),
+        BarColumn(bar_width=None),
+        TextColumn("{task.percentage:>3.0f}%"),
+        TimeElapsedColumn(),
+        console=console,
+        expand=True,
+    )
+    with progress:
+        overall = progress.add_task("[bold]All videos[/]", total=len(videos))
+        for n, video in enumerate(videos, 1):
+            name = video.stem
+            main_txt = output / (f"{name}.txt" if ai else f"{name}.original.txt")
+            if main_txt.exists() and not args.force:
+                skipped += 1
+                progress.console.print(f"[dim]({n}/{len(videos)}) {video.name}: already done, skipped[/]")
+                progress.advance(overall)
+                continue
+
+            short = video.name if len(video.name) <= 40 else video.name[:37] + "..."
+            step = progress.add_task(f"({n}/{len(videos)}) {short}: reading audio", total=100)
+
+            def say(msg: str, pct: float | None = None) -> None:
+                progress.update(step, description=f"({n}/{len(videos)}) {short}: {msg}",
+                                **({"completed": pct} if pct is not None else {}))
+
+            t0 = time.time()
+            try:
+                audio = load_audio(video)
+                total = max(len(audio) / SAMPLE_RATE, 0.1)
+                say(f"listening 0/{total:.0f}s", 5)
+                lines, lang = transcribe(
+                    model, audio, lambda sec: say(f"listening {sec:.0f}/{total:.0f}s", 5 + 65 * sec / total)
+                )
+                if not lines:
+                    skipped += 1
+                    say("no speech found, skipped", 100)
+                    log(f"{video.name}: no speech, skipped")
+                    continue
+                times = [(a, b) for a, b, _ in lines]
+                original = [t for _, _, t in lines]
+
+                if ai:
+                    provider, key, ai_model = ai
+                    try:
+                        original = run_ai(provider, key, ai_model, "clean", original,
+                                          lambda i, k: say(f"fixing spelling ({lang}) {i}/{k}", 72))
+                    except RuntimeError as e:
+                        log(f"{video.name}: clean-up failed, using raw transcript: {e}")
+                    english = run_ai(provider, key, ai_model, "en", original,
+                                     lambda i, k: say(f"translating to English {i}/{k}", 82))
+                    write_txt(main_txt, times, english, timestamps)
+                    if "hinglish" in extras and lang in ("hi", "ur"):
+                        hinglish = run_ai(provider, key, ai_model, "hinglish", original,
+                                          lambda i, k: say(f"writing Hinglish {i}/{k}", 92))
+                        write_txt(output / f"{name}.hinglish.txt", times, hinglish, timestamps)
+                if "original" in extras or not ai:
+                    write_txt(output / f"{name}.original.txt", times, original, timestamps)
+
+                done += 1
+                took = time.time() - t0
+                say(f"[green]done[/] in {took:.0f}s ({lang}, {len(lines)} lines)", 100)
+                log(f"{video.name}: done in {took:.0f}s, language={lang}, lines={len(lines)}")
+            except Exception as e:  # one bad video must not stop the batch
+                failed += 1
+                say(f"[red]failed: {str(e)[:80]}[/]", 100)
+                log(f"{video.name}: FAILED: {e}")
+            finally:
+                progress.advance(overall)
+
+    mins = (time.time() - started_all) / 60
+    colour = "green" if failed == 0 else "yellow"
+    console.print(f"\n[{colour}]Finished in {mins:.1f} min: {done} done, {skipped} skipped, {failed} failed.[/]")
+    console.print(f"Files are in {output}  (details: {log_path.name})")
+    log(f"end: done={done} skipped={skipped} failed={failed}")
+    return 0 if failed == 0 else 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())

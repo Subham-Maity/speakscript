@@ -1,0 +1,23 @@
+# Your API keys: never commit
+.env
+.env.*
+!.env.example
+
+# Your videos and results
+source/*
+!source/.gitkeep
+output/*
+!output/.gitkeep
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+env/
+
+# OS / editors
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

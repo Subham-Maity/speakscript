@@ -1,0 +1,117 @@
+# SpeakScript
+
+**Video to simple English script.**
+
+Turn any video (a reel, a lecture, a vlog) into a clean, **simple English** text file. One Python file, one command.
+
+```
+source/my-video.mp4   ──►   output/my-video.txt
+```
+
+It is built for Hindi / Hinglish videos with background music, and it works for any language Whisper understands (Urdu, Bengali, Tamil, Spanish, ...).
+
+## How it works
+
+1. **Listening (on your PC, free).** [faster-whisper](https://github.com/SYSTRAN/faster-whisper) with the `large-v3-turbo` model writes down what is said. Silero voice detection skips music and silence. The audio is cut into short pieces, so no part of the video is lost.
+2. **Clean-up and translation (AI model).** Only the **text** is sent to the AI model whose key you put in `.env`. It fixes mis-heard words, then translates into simple English. Your audio never leaves your computer.
+
+The cost is tiny: about **$0.01 per hour of video** with Gemini Flash-Lite or DeepSeek.
+
+## Setup (once)
+
+You need **Python 3.10+**.
+
+```bash
+git clone https://github.com/Subham-Maity/speakscript.git
+cd speakscript
+pip install -r requirements.txt
+```
+
+Then create your `.env` file and add **one** AI key:
+
+```bash
+# Windows
+copy .env.example .env
+# Mac / Linux
+cp .env.example .env
+```
+
+Open `.env` and paste your key after one of these:
+
+| Key in `.env`        | Model used automatically   | Where to get a key                       | Notes                 |
+| -------------------- | -------------------------- | ---------------------------------------- | --------------------- |
+| `GEMINI_API_KEY`     | `gemini-2.5-flash-lite`    | https://aistudio.google.com/apikey       | Free tier, cheapest   |
+| `DEEPSEEK_API_KEY`   | `deepseek-chat`            | https://platform.deepseek.com/api_keys   | Very cheap, good Hindi |
+| `OPENAI_API_KEY`     | `gpt-4.1-mini`             | https://platform.openai.com/api-keys     |                       |
+| `ANTHROPIC_API_KEY`  | `claude-haiku-5-5`         | https://console.anthropic.com/           |                       |
+| `GROQ_API_KEY`       | `llama-3.3-70b-versatile`  | https://console.groq.com/keys            | Free tier, very fast  |
+| `OPENROUTER_API_KEY` | `deepseek/deepseek-chat`   | https://openrouter.ai/keys               | Many models, one key  |
+
+If you set more than one key, the first one in this table is used. To choose a provider yourself, set `AI_PROVIDER`; to change its model, set `AI_MODEL`.
+
+`.env` is in `.gitignore`, so **your key is never pushed to GitHub**. Only `.env.example` (no keys) is shared.
+
+## Use
+
+1. Put your videos in the **`source/`** folder.
+2. Run:
+
+   ```bash
+   python transcribe.py
+   ```
+
+3. Collect the results from the **`output/`** folder. Each file has the same name as its video, ending in `.txt`.
+
+While it runs you see the chosen models, a progress bar for each video (reading audio, listening, fixing spelling, translating), and an overall bar.
+
+- **Run it again any time.** Videos that already have a `.txt` are skipped. Use `python transcribe.py --force` to redo them.
+- **One video failing does not stop the rest.** The reason is shown on screen and saved in `output/transcribe_log.txt`.
+- **No AI key?** You still get `<name>.original.txt`, the transcript in the spoken language.
+
+The first run downloads the speech model (about 1.6 GB) once.
+
+## Options (`.env`)
+
+| Variable         | Default          | What it does                                                                         |
+| ---------------- | ---------------- | ------------------------------------------------------------------------------------ |
+| `WHISPER_MODEL`  | `large-v3-turbo` | Speech model: `large-v3` (most accurate, slow), `medium`, `small`, `base` (fastest)    |
+| `WHISPER_DEVICE` | `auto`           | `auto` uses an NVIDIA GPU when available, otherwise the CPU; or set `cpu` / `cuda`    |
+| `LANGUAGE`       | `auto`           | Spoken language, e.g. `hi`, `en`, `ur`. Set it if auto-detection picks the wrong one  |
+| `EXTRA_OUTPUTS`  | (empty)          | Also write `original` (spoken language) and/or `hinglish` (Roman Hindi), e.g. `original,hinglish` |
+| `TIMESTAMPS`     | `false`          | `true` puts `[mm:ss]` before each line                                               |
+| `SOURCE_DIR`, `OUTPUT_DIR` | `./source`, `./output` | Use other folders                                                        |
+
+Command-line flags: `--source DIR`, `--output DIR`, `--force`.
+
+## Speed
+
+On a normal laptop CPU, a 1-minute video takes about 1 minute. An NVIDIA GPU is 5 to 10 times faster.
+
+The GPU needs the CUDA 12 and cuDNN 9 libraries. The easiest way to get them (about 1 GB):
+
+```bash
+pip install nvidia-cublas-cu12 nvidia-cudnn-cu12==9.*
+```
+
+The script finds them on its own. If they are missing, it says so and uses the CPU, so it never gets stuck. Older cards such as the GTX 10xx series run in `int8` mode automatically.
+
+## Privacy
+
+- Audio and video stay on your machine.
+- Only the transcript text goes to the AI provider you chose, under that provider's terms.
+- Keys are read from `.env`, which git ignores.
+
+## Troubleshooting
+
+| Problem                                | Fix                                                                                     |
+| -------------------------------------- | --------------------------------------------------------------------------------------- |
+| `No videos found`                      | Put the files in `source/`, or pass `--source "path"`                                  |
+| `HTTP 401` / `HTTP 403`                | The key is wrong or has no credit; check `.env`                                         |
+| `HTTP 404` / model not found           | The provider renamed its model; set `AI_MODEL` in `.env` to a current one              |
+| `HTTP 429`                             | Rate limit on a free key; wait, or add a second provider's key and set `AI_PROVIDER`   |
+| Wrong language detected                | Set `LANGUAGE=hi` (or your language) in `.env`                                          |
+| Slow                                   | Use a GPU, or `WHISPER_MODEL=small` (less accurate)                                     |
+
+## License
+
+MIT. See [LICENSE](LICENSE).
