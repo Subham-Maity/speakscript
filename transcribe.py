@@ -25,7 +25,9 @@ import urllib.request
 from dataclasses import dataclass
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parent
+# Inside the packaged .exe, settings and output live next to the program.
+ROOT = Path(sys.executable if getattr(sys, "frozen", False) else __file__).resolve().parent
+NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)  # no console flashes from the .exe
 VIDEO_EXTS = {".mp4", ".mov", ".mkv", ".avi", ".webm", ".m4v", ".flv", ".wmv", ".mp3", ".wav", ".m4a"}
 SAMPLE_RATE = 16_000
 LINES_PER_REQUEST = 40
@@ -224,10 +226,30 @@ def load_audio(video: Path):
          "-vn", "-ac", "1", "-ar", str(SAMPLE_RATE), "-f", "s16le", "-"],
         capture_output=True,
         check=False,
+        creationflags=NO_WINDOW,
     )
     if proc.returncode != 0:
         raise RuntimeError(f"could not read audio: {proc.stderr.decode(errors='replace')[-300:]}")
     return np.frombuffer(proc.stdout, dtype=np.int16).astype(np.float32) / 32768.0
+
+
+def cuda_library_dirs() -> list[Path]:
+    """Folders that may hold the CUDA libraries: ./cuda next to the program, or the pip
+    wheels of this Python (the .exe looks at the Python installed on the PC)."""
+    bases = [ROOT / "cuda"]
+    if getattr(sys, "frozen", False):
+        python = shutil.which("python")
+        if python:
+            bases.append(Path(python).parent / "Lib" / "site-packages" / "nvidia")
+    else:
+        try:
+            import nvidia  # namespace package from those pip wheels
+
+            bases.extend(Path(p) for p in nvidia.__path__)
+        except ImportError:
+            pass
+    dirs = [d for base in bases if base.is_dir() for d in [*base.glob("*/bin"), *base.glob("*/lib")]]
+    return ([ROOT / "cuda"] if (ROOT / "cuda").is_dir() else []) + dirs
 
 
 def cuda_libraries_ok() -> bool:
@@ -237,16 +259,10 @@ def cuda_libraries_ok() -> bool:
 
     # Libraries installed with `pip install nvidia-cublas-cu12 nvidia-cudnn-cu12` live inside
     # site-packages; make them findable.
-    try:
-        import nvidia  # namespace package from those pip wheels
-
-        for base in nvidia.__path__:
-            for lib_dir in list(Path(base).glob("*/bin")) + list(Path(base).glob("*/lib")):
-                os.environ["PATH"] = str(lib_dir) + os.pathsep + os.environ.get("PATH", "")
-                if hasattr(os, "add_dll_directory"):
-                    os.add_dll_directory(str(lib_dir))
-    except ImportError:
-        pass
+    for lib_dir in cuda_library_dirs():
+        os.environ["PATH"] = str(lib_dir) + os.pathsep + os.environ.get("PATH", "")
+        if hasattr(os, "add_dll_directory"):
+            os.add_dll_directory(str(lib_dir))
 
     if sys.platform == "win32":
         names = [["cublas64_12.dll"], ["cudnn_ops64_9.dll", "cudnn64_9.dll"]]
@@ -367,6 +383,46 @@ def write_txt(path: Path, times, texts: list[str], timestamps: bool) -> None:
     path.write_text(body.strip() + "\n", encoding="utf-8")
 
 
+# --------------------------------------------------------------------------- one video
+
+
+def process_video(model, video: Path, output: Path, ai, extras: set[str], timestamps: bool, say, log):
+    """Turn one video into text files. `say(message, percent)` reports progress.
+    Returns (language, line_count, main_txt), or None when there is no speech."""
+    name = video.stem
+    main_txt = output / (f"{name}.txt" if ai else f"{name}.original.txt")
+    say("reading audio", 1)
+    audio = load_audio(video)
+    total = max(len(audio) / SAMPLE_RATE, 0.1)
+    say(f"listening 0/{total:.0f}s", 5)
+    lines, lang = transcribe(
+        model, audio, lambda sec: say(f"listening {sec:.0f}/{total:.0f}s", 5 + 65 * sec / total)
+    )
+    if not lines:
+        return None
+    times = [(a, b) for a, b, _ in lines]
+    original = [t for _, _, t in lines]
+
+    if ai:
+        provider, key, ai_model = ai
+        try:
+            original = run_ai(provider, key, ai_model, "clean", original,
+                              lambda i, k: say(f"fixing spelling ({lang}) {i}/{k}", 72),
+                              allow_missing=True)
+        except RuntimeError as e:
+            log(f"{video.name}: clean-up failed, using raw transcript: {e}")
+        english = run_ai(provider, key, ai_model, "en", original,
+                         lambda i, k: say(f"translating to English {i}/{k}", 82))
+        write_txt(main_txt, times, english, timestamps)
+        if "hinglish" in extras and lang in ("hi", "ur"):
+            hinglish = run_ai(provider, key, ai_model, "hinglish", original,
+                              lambda i, k: say(f"writing Hinglish {i}/{k}", 92))
+            write_txt(output / f"{name}.hinglish.txt", times, hinglish, timestamps)
+    if "original" in extras or not ai:
+        write_txt(output / f"{name}.original.txt", times, original, timestamps)
+    return lang, len(lines), main_txt
+
+
 # --------------------------------------------------------------------------- main
 
 
@@ -449,42 +505,17 @@ def main() -> int:
 
             t0 = time.time()
             try:
-                audio = load_audio(video)
-                total = max(len(audio) / SAMPLE_RATE, 0.1)
-                say(f"listening 0/{total:.0f}s", 5)
-                lines, lang = transcribe(
-                    model, audio, lambda sec: say(f"listening {sec:.0f}/{total:.0f}s", 5 + 65 * sec / total)
-                )
-                if not lines:
+                result = process_video(model, video, output, ai, extras, timestamps, say, log)
+                if result is None:
                     skipped += 1
                     say("no speech found, skipped", 100)
                     log(f"{video.name}: no speech, skipped")
                     continue
-                times = [(a, b) for a, b, _ in lines]
-                original = [t for _, _, t in lines]
-
-                if ai:
-                    provider, key, ai_model = ai
-                    try:
-                        original = run_ai(provider, key, ai_model, "clean", original,
-                                          lambda i, k: say(f"fixing spelling ({lang}) {i}/{k}", 72),
-                                          allow_missing=True)
-                    except RuntimeError as e:
-                        log(f"{video.name}: clean-up failed, using raw transcript: {e}")
-                    english = run_ai(provider, key, ai_model, "en", original,
-                                     lambda i, k: say(f"translating to English {i}/{k}", 82))
-                    write_txt(main_txt, times, english, timestamps)
-                    if "hinglish" in extras and lang in ("hi", "ur"):
-                        hinglish = run_ai(provider, key, ai_model, "hinglish", original,
-                                          lambda i, k: say(f"writing Hinglish {i}/{k}", 92))
-                        write_txt(output / f"{name}.hinglish.txt", times, hinglish, timestamps)
-                if "original" in extras or not ai:
-                    write_txt(output / f"{name}.original.txt", times, original, timestamps)
-
+                lang, count, _ = result
                 done += 1
                 took = time.time() - t0
-                say(f"[green]done[/] in {took:.0f}s ({lang}, {len(lines)} lines)", 100)
-                log(f"{video.name}: done in {took:.0f}s, language={lang}, lines={len(lines)}")
+                say(f"[green]done[/] in {took:.0f}s ({lang}, {count} lines)", 100)
+                log(f"{video.name}: done in {took:.0f}s, language={lang}, lines={count}")
             except Exception as e:  # one bad video must not stop the batch
                 failed += 1
                 say(f"[red]failed: {str(e)[:80]}[/]", 100)

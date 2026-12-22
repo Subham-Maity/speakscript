@@ -2,3 +2,4 @@ faster-whisper>=1.1
 numpy
 rich>=13
 imageio-ffmpeg>=0.5
+tkinterdnd2>=0.4

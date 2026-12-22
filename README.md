@@ -70,6 +70,18 @@ While it runs you see the chosen models, a progress bar for each video (reading 
 
 The first run downloads the speech model (about 1.6 GB) once.
 
+## Window app (drag and drop)
+
+Prefer a window to the terminal?
+
+```bash
+python gui.py
+```
+
+Drag videos or folders onto it, paste your AI key once, press **Start**. Each video shows its own progress; click a finished one to read its text, or press **Show all results**.
+
+To build a Windows program, run `build.bat`. It creates `dist/SpeakScript/SpeakScript.exe` (about 400 MB, keep the whole folder together). Its `.env` and `output/` live in that folder. For GPU speed the .exe uses the CUDA libraries from your installed Python (see Speed), or from a `cuda/` folder next to it.
+
 ## Options (`.env`)
 
 | Variable         | Default          | What it does                                                                         |
