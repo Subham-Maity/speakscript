@@ -45,10 +45,10 @@ Open `.env` and paste your key after one of these:
 | `OPENAI_API_KEY`     | `gpt-4.1-mini`             | https://platform.openai.com/api-keys     |                       |
 | `ANTHROPIC_API_KEY`  | `claude-haiku-5-5`         | https://console.anthropic.com/           |                       |
 | `GROQ_API_KEY`       | `llama-3.3-70b-versatile`  | https://console.groq.com/keys            | Free tier, very fast  |
-| `OPENROUTER_API_KEY` | `deepseek/deepseek-chat`   | https://openrouter.ai/keys               | Many models, one key  |
+| `OPENROUTER_API_KEY` | `openrouter/free`          | https://openrouter.ai/keys               | Free, picks a model itself; 50 requests a day |
 | `FREEMODEL_API_KEY`  | `claude-haiku-5.5`         | https://freemodel.in/dashboard           | 1M free tokens a month |
 
-If you set more than one key, the first one in this table is used. To choose a provider yourself, set `AI_PROVIDER`; to change its model, set `AI_MODEL`.
+If you set more than one key, the first one in this table is used. To choose a provider yourself, set `AI_PROVIDER`; to change its model, set `AI_MODEL` (or one per provider, such as `OPENROUTER_MODEL`). The window app has a **Model** box for this.
 
 `.env` is in `.gitignore`, so **your key is never pushed to GitHub**. Only `.env.example` (no keys) is shared.
 

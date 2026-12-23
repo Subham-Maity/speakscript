@@ -62,12 +62,14 @@ class App(TkinterDnD.Tk):
         current = core.pick_provider()
         self.provider = tk.StringVar(value=current[0].name if current else "gemini")
         self.api_key = tk.StringVar()
+        self.model_name = tk.StringVar()
         self.timestamps = tk.BooleanVar(value=core.env("TIMESTAMPS").lower() == "true")
         self.hinglish = tk.BooleanVar(value="hinglish" in core.env("EXTRA_OUTPUTS").lower())
         self.redo = tk.BooleanVar(value=False)
 
         self._build()
         self._key_status()
+        self._show_model()
         self._load_session()
         self.drop_target_register(DND_FILES)
         self.dnd_bind("<<Drop>>", lambda e: self.add_paths(self.tk.splitlist(e.data)))
@@ -87,7 +89,7 @@ class App(TkinterDnD.Tk):
         box = ttk.Combobox(top, textvariable=self.provider, state="readonly", width=11,
                            values=[p.name for p in core.PROVIDERS])
         box.pack(side="left", padx=(4, 8))
-        box.bind("<<ComboboxSelected>>", lambda _e: self._key_status())
+        box.bind("<<ComboboxSelected>>", lambda _e: (self._key_status(), self._show_model()))
         ttk.Label(top, text="API key").pack(side="left")
         ttk.Entry(top, textvariable=self.api_key, show="*", width=28).pack(side="left", padx=4)
         ttk.Button(top, text="Save key", command=self.save_key).pack(side="left")
@@ -96,6 +98,13 @@ class App(TkinterDnD.Tk):
         ttk.Label(top, text="Spoken language").pack(side="left", padx=(12, 4))
         ttk.Combobox(top, textvariable=self.language, state="readonly", width=16,
                      values=list(LANGUAGES)).pack(side="left")
+
+        model = ttk.Frame(self, padding=(10, 0, 10, 8))
+        model.pack(fill="x")
+        ttk.Label(model, text="Model").pack(side="left")
+        ttk.Entry(model, textvariable=self.model_name, width=40).pack(side="left", padx=(4, 8))
+        self.model_label = ttk.Label(model, text="", foreground="#666")
+        self.model_label.pack(side="left")
 
         opts = ttk.Frame(self, padding=(10, 0))
         opts.pack(fill="x")
@@ -283,6 +292,19 @@ class App(TkinterDnD.Tk):
         self.key_label.config(text=f"saved (...{saved[-4:]})" if saved else "no key yet",
                               foreground="#1a7f37" if saved else "#b42318")
 
+    def _show_model(self) -> None:
+        p = next(p for p in core.PROVIDERS if p.name == self.provider.get())
+        self.model_name.set(p.model)
+        self.model_label.config(text=f"default: {p.default_model}")
+
+    def _save_model(self) -> None:
+        """Remember the model for this AI; an empty box goes back to the default."""
+        p = next(p for p in core.PROVIDERS if p.name == self.provider.get())
+        name = self.model_name.get().strip()
+        if name != p.model:
+            self._write_env({p.model_var: name})
+        self._show_model()
+
     def _write_env(self, values: dict[str, str]) -> None:
         path = core.ROOT / ".env"
         lines = path.read_text(encoding="utf-8-sig").splitlines() if path.is_file() else []
@@ -356,6 +378,7 @@ class App(TkinterDnD.Tk):
         if not self.files:
             messagebox.showinfo("SpeakScript", "Drag some videos onto the window first.")
             return
+        self._save_model()
         os.environ["AI_PROVIDER"] = self.provider.get()
         ai = core.pick_provider()
         if not ai:

@@ -63,6 +63,15 @@ class Provider:
     url: str
     style: str  # "openai" (chat/completions) or "anthropic" (messages)
     max_tokens: int = 0  # 0 = the provider's own default
+    options: tuple = ()  # extra request fields as (name, value) pairs
+
+    @property
+    def model_var(self) -> str:
+        return f"{self.name.upper()}_MODEL"
+
+    @property
+    def model(self) -> str:
+        return env(self.model_var) or env("AI_MODEL", self.default_model)
 
 
 # Order = preference when several keys are set: cheapest good model first.
@@ -77,8 +86,11 @@ PROVIDERS = [
              "https://api.anthropic.com/v1/messages", "anthropic"),
     Provider("groq", "GROQ_API_KEY", "llama-3.3-70b-versatile",
              "https://api.groq.com/openai/v1/chat/completions", "openai"),
-    Provider("openrouter", "OPENROUTER_API_KEY", "deepseek/deepseek-chat",
-             "https://openrouter.ai/api/v1/chat/completions", "openai"),
+    # openrouter/free picks a free model by itself, so it works without credit. OpenRouter reserves
+    # credit for the longest possible answer, so a paid model needs max_tokens on a small balance.
+    Provider("openrouter", "OPENROUTER_API_KEY", "openrouter/free",
+             "https://openrouter.ai/api/v1/chat/completions", "openai", max_tokens=8192,
+             options=(("reasoning", {"enabled": False}),)),
     # Its models may think first, and thinking counts as output, so leave room for the answer.
     Provider("freemodel", "FREEMODEL_API_KEY", "claude-haiku-5.5",
              "https://freemodel.in/v1/chat/completions", "openai", max_tokens=16000),
@@ -93,7 +105,7 @@ def pick_provider() -> tuple[Provider, str, str] | None:
             continue
         key = env(p.key_var)
         if key:
-            return p, key, env("AI_MODEL", p.default_model)
+            return p, key, p.model
     return None
 
 
@@ -129,8 +141,15 @@ FORMAT_RULE = (
 
 def _post(url: str, body: dict, headers: dict, timeout: int = 180) -> dict:
     req = urllib.request.Request(url, data=json.dumps(body).encode(), headers=headers)
+    deadline = time.monotonic() + timeout
+    data = b""
     with urllib.request.urlopen(req, timeout=timeout) as r:
-        return json.load(r)
+        # Some services send blank lines while a slow model works, which never trips the socket timeout.
+        while chunk := r.read1(65536):
+            data += chunk
+            if time.monotonic() > deadline:
+                raise TimeoutError(f"no answer after {timeout} seconds")
+    return json.loads(data)
 
 
 def _extract_json(text: str) -> dict:
@@ -138,6 +157,18 @@ def _extract_json(text: str) -> dict:
     text = re.sub(r"^```(?:json)?\s*|\s*```$", "", text)
     start, end = text.find("{"), text.rfind("}")
     return json.loads(text[start : end + 1])
+
+
+HINDI_WORDS = set("hai hain ke ka ki ko aur nahi nahin mein se ho kya aap yeh woh toh bhi karo karna raha".split())
+
+
+def _not_english(texts) -> bool:
+    """True when a "translation" is still Hindi, in Hindi letters or in English letters (Hinglish)."""
+    text = " ".join(texts)
+    if len(re.findall(r"[\u0900-\u097F\u0600-\u06FF]", text)) > len(text) * 0.2:
+        return True
+    words = re.findall(r"[a-z]+", text.lower())
+    return len(words) >= 8 and sum(w in HINDI_WORDS for w in words) > len(words) * 0.12
 
 
 def _error_text(body: str) -> str:
@@ -162,7 +193,7 @@ def ask_ai(provider: Provider, key: str, model: str, task: str, items: list[tupl
     user = json.dumps({"lines": [{"i": i, "t": t} for i, t in items]}, ensure_ascii=False)
     wanted = {i for i, _ in items}
     last_error: Exception | None = None
-    options: dict = {"temperature": 0.2}
+    options: dict = {"temperature": 0.2, **dict(provider.options)}
     if provider.max_tokens:
         options["max_tokens"] = provider.max_tokens
     for attempt in range(3):
@@ -191,12 +222,17 @@ def ask_ai(provider: Provider, key: str, model: str, task: str, items: list[tupl
                     value = str(row.get("t", "")).strip()
                     if i in wanted and value:
                         got[i] = value
+            if task == "en" and _not_english(got.values()):
+                raise ValueError(f"{data.get('model', model)} answered in Hindi, not English")
             return got
         except urllib.error.HTTPError as e:
             detail = _error_text(e.read().decode(errors="replace"))
             last_error = RuntimeError(f"HTTP {e.code} from {provider.name}: {detail}")
-            if e.code in (400, 422) and "temperature" in detail.lower() and options.pop("temperature", None):
-                continue  # this model does not take a temperature: ask again without it
+            refused = [o for o in ("temperature", "reasoning") if o in options and o in detail.lower()]
+            if e.code in (400, 422) and refused:
+                for name in refused:
+                    del options[name]
+                continue  # this model does not take that option: ask again without it
             if e.code in (400, 401, 402, 403, 404, 422):
                 break  # bad key / model name / no tokens left: retrying will not help
             wait = max(wait, _retry_after(e.headers))
