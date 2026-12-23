@@ -46,6 +46,7 @@ Open `.env` and paste your key after one of these:
 | `ANTHROPIC_API_KEY`  | `claude-haiku-5-5`         | https://console.anthropic.com/           |                       |
 | `GROQ_API_KEY`       | `llama-3.3-70b-versatile`  | https://console.groq.com/keys            | Free tier, very fast  |
 | `OPENROUTER_API_KEY` | `deepseek/deepseek-chat`   | https://openrouter.ai/keys               | Many models, one key  |
+| `FREEMODEL_API_KEY`  | `claude-haiku-5.5`         | https://freemodel.in/dashboard           | 1M free tokens a month |
 
 If you set more than one key, the first one in this table is used. To choose a provider yourself, set `AI_PROVIDER`; to change its model, set `AI_MODEL`.
 
@@ -123,6 +124,7 @@ The script finds them on its own. If they are missing, it says so and uses the C
 | -------------------------------------- | --------------------------------------------------------------------------------------- |
 | `No videos found`                      | Put the files in `source/`, or pass `--source "path"`                                  |
 | `HTTP 401` / `HTTP 403`                | The key is wrong or has no credit; check `.env`                                         |
+| `HTTP 402`                             | No tokens or credit left; top up, or choose another AI and press Retry failed           |
 | `HTTP 404` / model not found           | The provider renamed its model; set `AI_MODEL` in `.env` to a current one              |
 | `HTTP 429`                             | Rate limit on a free key; wait, or add a second provider's key and set `AI_PROVIDER`   |
 | Wrong language detected                | Set `LANGUAGE=hi` (or your language) in `.env`, delete that video's `.txt`, run again    |

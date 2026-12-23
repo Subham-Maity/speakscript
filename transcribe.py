@@ -62,6 +62,7 @@ class Provider:
     default_model: str
     url: str
     style: str  # "openai" (chat/completions) or "anthropic" (messages)
+    max_tokens: int = 0  # 0 = the provider's own default
 
 
 # Order = preference when several keys are set: cheapest good model first.
@@ -78,6 +79,9 @@ PROVIDERS = [
              "https://api.groq.com/openai/v1/chat/completions", "openai"),
     Provider("openrouter", "OPENROUTER_API_KEY", "deepseek/deepseek-chat",
              "https://openrouter.ai/api/v1/chat/completions", "openai"),
+    # Its models may think first, and thinking counts as output, so leave room for the answer.
+    Provider("freemodel", "FREEMODEL_API_KEY", "claude-haiku-5.5",
+             "https://freemodel.in/v1/chat/completions", "openai", max_tokens=16000),
 ]
 
 
@@ -136,13 +140,33 @@ def _extract_json(text: str) -> dict:
     return json.loads(text[start : end + 1])
 
 
+def _error_text(body: str) -> str:
+    """The readable message inside an API error reply, or the start of the raw reply."""
+    try:
+        return str(json.loads(body)["error"]["message"])[:300]
+    except (ValueError, KeyError, TypeError):
+        return body[:300]
+
+
+def _retry_after(headers) -> float:
+    """Seconds the server asks us to wait (rate limit), at most 60; 0 when it does not say."""
+    try:
+        return min(max(float(headers.get("Retry-After", 0)), 0), 60)
+    except (TypeError, ValueError):
+        return 0
+
+
 def ask_ai(provider: Provider, key: str, model: str, task: str, items: list[tuple[int, str]]) -> dict[int, str]:
     """Send numbered lines; return {number: text} for every number the model answered."""
     system = PROMPTS[task] + FORMAT_RULE
     user = json.dumps({"lines": [{"i": i, "t": t} for i, t in items]}, ensure_ascii=False)
     wanted = {i for i, _ in items}
     last_error: Exception | None = None
+    options: dict = {"temperature": 0.2}
+    if provider.max_tokens:
+        options["max_tokens"] = provider.max_tokens
     for attempt in range(3):
+        wait = 2 * (attempt + 1)
         try:
             if provider.style == "anthropic":
                 data = _post(
@@ -155,7 +179,7 @@ def ask_ai(provider: Provider, key: str, model: str, task: str, items: list[tupl
             else:
                 data = _post(
                     provider.url,
-                    {"model": model, "temperature": 0.2,
+                    {"model": model, **options,
                      "messages": [{"role": "system", "content": system}, {"role": "user", "content": user}]},
                     {"Content-Type": "application/json", "Authorization": f"Bearer {key}"},
                 )
@@ -169,13 +193,17 @@ def ask_ai(provider: Provider, key: str, model: str, task: str, items: list[tupl
                         got[i] = value
             return got
         except urllib.error.HTTPError as e:
-            detail = e.read().decode(errors="replace")[:300]
+            detail = _error_text(e.read().decode(errors="replace"))
             last_error = RuntimeError(f"HTTP {e.code} from {provider.name}: {detail}")
-            if e.code in (400, 401, 403, 404):
-                break  # bad key / model name: retrying will not help
+            if e.code in (400, 422) and "temperature" in detail.lower() and options.pop("temperature", None):
+                continue  # this model does not take a temperature: ask again without it
+            if e.code in (400, 401, 402, 403, 404, 422):
+                break  # bad key / model name / no tokens left: retrying will not help
+            wait = max(wait, _retry_after(e.headers))
         except (urllib.error.URLError, TimeoutError, ValueError, KeyError, TypeError, json.JSONDecodeError) as e:
             last_error = e
-        time.sleep(2 * (attempt + 1))
+        if attempt < 2:
+            time.sleep(wait)
     raise RuntimeError(f"{provider.name} ({model}) failed: {last_error}")
 
 
