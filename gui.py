@@ -66,6 +66,7 @@ class App(TkinterDnD.Tk):
         self.timestamps = tk.BooleanVar(value=core.env("TIMESTAMPS").lower() == "true")
         self.hinglish = tk.BooleanVar(value="hinglish" in core.env("EXTRA_OUTPUTS").lower())
         self.redo = tk.BooleanVar(value=False)
+        self.no_ai = core.env("NO_AI").lower() == "true"  # the "No API key" tab
 
         self._build()
         self._key_status()
@@ -83,33 +84,42 @@ class App(TkinterDnD.Tk):
         style.configure("Treeview", rowheight=24)
         style.configure("Start.TButton", font=("Segoe UI", 11, "bold"), padding=6)
 
-        top = ttk.Frame(self, padding=(10, 8))
+        self.tabs = ttk.Notebook(self)
+        self.tabs.pack(fill="x", padx=10, pady=(8, 0))
+        self.tabs.add(ttk.Frame(self.tabs), text="  Translate with AI  ")
+        self.tabs.add(ttk.Frame(self.tabs), text="  No API key  ")
+        self.tabs.select(int(self.no_ai))
+
+        self.top = top = ttk.Frame(self, padding=(10, 8))
         top.pack(fill="x")
-        ttk.Label(top, text="AI").pack(side="left")
-        box = ttk.Combobox(top, textvariable=self.provider, state="readonly", width=11,
+        self.ai_bar = ai_bar = ttk.Frame(top)
+        self.no_ai_label = ttk.Label(top, text="No AI: only the speech model on this PC, saved as <name>.original.txt")
+        ttk.Label(ai_bar, text="AI").pack(side="left")
+        box = ttk.Combobox(ai_bar, textvariable=self.provider, state="readonly", width=11,
                            values=[p.name for p in core.PROVIDERS])
         box.pack(side="left", padx=(4, 8))
         box.bind("<<ComboboxSelected>>", lambda _e: (self._key_status(), self._show_model()))
-        ttk.Label(top, text="API key").pack(side="left")
-        ttk.Entry(top, textvariable=self.api_key, show="*", width=28).pack(side="left", padx=4)
-        ttk.Button(top, text="Save key", command=self.save_key).pack(side="left")
-        self.key_label = ttk.Label(top, text="")
+        ttk.Label(ai_bar, text="API key").pack(side="left")
+        ttk.Entry(ai_bar, textvariable=self.api_key, show="*", width=28).pack(side="left", padx=4)
+        ttk.Button(ai_bar, text="Save key", command=self.save_key).pack(side="left")
+        self.key_label = ttk.Label(ai_bar, text="")
         self.key_label.pack(side="left", padx=8)
         ttk.Label(top, text="Spoken language").pack(side="left", padx=(12, 4))
         ttk.Combobox(top, textvariable=self.language, state="readonly", width=16,
                      values=list(LANGUAGES)).pack(side="left")
 
-        model = ttk.Frame(self, padding=(10, 0, 10, 8))
+        self.model_bar = model = ttk.Frame(self, padding=(10, 0, 10, 8))
         model.pack(fill="x")
         ttk.Label(model, text="Model").pack(side="left")
         ttk.Entry(model, textvariable=self.model_name, width=40).pack(side="left", padx=(4, 8))
         self.model_label = ttk.Label(model, text="", foreground="#666")
         self.model_label.pack(side="left")
 
-        opts = ttk.Frame(self, padding=(10, 0))
+        self.opts = opts = ttk.Frame(self, padding=(10, 0))
         opts.pack(fill="x")
         ttk.Checkbutton(opts, text="Timestamps", variable=self.timestamps).pack(side="left")
-        ttk.Checkbutton(opts, text="Also Hinglish file", variable=self.hinglish).pack(side="left", padx=10)
+        self.hinglish_box = ttk.Checkbutton(opts, text="Also Hinglish file", variable=self.hinglish)
+        self.hinglish_box.pack(side="left", padx=10)
         ttk.Checkbutton(opts, text="Redo finished videos", variable=self.redo).pack(side="left")
         ttk.Button(opts, text="Open output folder", command=self.open_output).pack(side="right")
         ttk.Button(opts, text="Change...", command=self.choose_output).pack(side="right", padx=4)
@@ -174,6 +184,36 @@ class App(TkinterDnD.Tk):
         self.progress.pack(side="left", fill="x", expand=True, padx=6)
         self.status = ttk.Label(bottom, text="Ready", width=46)
         self.status.pack(side="left")
+        self._show_mode()
+        self.tabs.bind("<<NotebookTabChanged>>", lambda _e: self._change_mode())
+
+    def _show_mode(self) -> None:
+        """Show the AI settings on the AI tab only."""
+        for widget in (self.ai_bar, self.no_ai_label, self.model_bar):
+            widget.pack_forget()
+        if self.no_ai:
+            self.no_ai_label.pack(side="left")
+        else:
+            self.ai_bar.pack(side="left")
+            self.model_bar.pack(fill="x", after=self.top)
+        self.hinglish_box.config(state="disabled" if self.no_ai else "normal")
+
+    def _change_mode(self) -> None:
+        """Each tab writes its own file, so "done" is worked out again for the tab on screen."""
+        no_ai = self.tabs.index("current") == 1
+        if no_ai == self.no_ai or self.busy():
+            return
+        self.no_ai = no_ai
+        self._write_env({"NO_AI": "true" if no_ai else "false"})
+        self._show_mode()
+        self.results.clear()
+        for row, video in self.files.items():
+            done = self._main_txt(video)
+            if done.exists():
+                self.results[row] = done
+            self.tree.set(row, "status", "already done" if done.exists() else "waiting")
+        self.set_text("Text (click a finished video)", "")
+        self._session_changed()
 
     # ------------------------------------------------------------------ session
 
@@ -281,7 +321,7 @@ class App(TkinterDnD.Tk):
         self._session_changed()
 
     def _main_txt(self, video: Path) -> Path:
-        suffix = ".txt" if core.pick_provider() else ".original.txt"
+        suffix = ".txt" if not self.no_ai and core.pick_provider() else ".original.txt"
         return Path(self.output_dir.get()) / f"{video.stem}{suffix}"
 
     # ------------------------------------------------------------------ settings and output
@@ -353,7 +393,8 @@ class App(TkinterDnD.Tk):
 
     def show_all(self) -> None:
         folder = Path(self.output_dir.get())
-        texts = [p for p in sorted(folder.glob("*.txt")) if p.name != "transcribe_log.txt"] if folder.is_dir() else []
+        texts = [p for p in sorted(folder.glob("*.txt")) if p.name != "transcribe_log.txt"
+                 and p.name.endswith(".original.txt") == self.no_ai] if folder.is_dir() else []
         body = "\n\n".join(f"=== {p.name} ===\n{p.read_text(encoding='utf-8').strip()}" for p in texts)
         self.set_text(f"All results ({len(texts)} files)", body or "The output folder has no text files yet.")
 
@@ -373,22 +414,26 @@ class App(TkinterDnD.Tk):
         """Run every video in the list, or only `rows`."""
         if self.busy():
             return
-        if self.api_key.get().strip():
+        if not self.no_ai and self.api_key.get().strip():
             self.save_key()
         if not self.files:
             messagebox.showinfo("SpeakScript", "Drag some videos onto the window first.")
             return
-        self._save_model()
-        os.environ["AI_PROVIDER"] = self.provider.get()
-        ai = core.pick_provider()
-        if not ai:
-            messagebox.showwarning("SpeakScript", f"No API key for {self.provider.get()}. Paste it and press Save key.")
-            return
+        ai = None
+        if not self.no_ai:
+            self._save_model()
+            os.environ["AI_PROVIDER"] = self.provider.get()
+            ai = core.pick_provider()
+            if not ai:
+                messagebox.showwarning(
+                    "SpeakScript", f"No API key for {self.provider.get()}. Paste it and press Save key, "
+                                   "or use the No API key tab.")
+                return
         os.environ["LANGUAGE"] = LANGUAGES[self.language.get()]
         job = {
             "ai": ai,
             "output": Path(self.output_dir.get()),
-            "extras": {"hinglish"} if self.hinglish.get() else set(),
+            "extras": {"hinglish"} if ai and self.hinglish.get() else set(),
             "timestamps": self.timestamps.get(),
             # A failed video may have left a text file behind, so it is always done again.
             "redo": set(self.files) if self.redo.get() else set(self.failed_rows()),
@@ -396,6 +441,7 @@ class App(TkinterDnD.Tk):
         }
         self.stop_flag.clear()
         self.running = True
+        self.tabs.tab(int(not self.no_ai), state="disabled")
         self._session_changed()
         self.start_button.config(state="disabled")
         self.stop_button.config(state="normal")
@@ -435,7 +481,7 @@ class App(TkinterDnD.Tk):
             for n, (row, video) in enumerate(job["videos"]):
                 if self.stop_flag.is_set():
                     break
-                main_txt = output / f"{video.stem}.txt"
+                main_txt = output / (f"{video.stem}.txt" if job["ai"] else f"{video.stem}.original.txt")
                 if main_txt.exists() and row not in job["redo"]:
                     skipped += 1
                     post(("row", row, "already done", main_txt))
@@ -500,6 +546,7 @@ class App(TkinterDnD.Tk):
                 self.start_button.config(state="normal")
                 self.stop_button.config(state="disabled")
                 self.running = False
+                self.tabs.tab(int(not self.no_ai), state="normal")
                 self._session_changed()
         self.after(100, self._poll)
 

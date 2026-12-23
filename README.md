@@ -73,6 +73,8 @@ The first run downloads the speech model (about 1.6 GB) once.
 
 ## Window app (drag and drop)
 
+It has two tabs. **Translate with AI** gives simple English and needs a key. **No API key** only runs the speech model on your PC and saves what was said as `<name>.original.txt`, in the spoken language, for you to translate anywhere you like.
+
 Prefer a window to the terminal?
 
 ```bash
