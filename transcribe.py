@@ -402,24 +402,46 @@ def choose_language(model, audio) -> str:
     return lang
 
 
-def transcribe(model, audio, on_progress) -> tuple[list[tuple[float, float, str]], str]:
-    language = choose_language(model, audio)
-    segments, _info = model.transcribe(
+# Whisper stops writing after about 224 tokens per piece and drops the rest of the speech.
+TOKEN_LIMIT = 220
+# Whisper rejects text that compresses too well, to catch "ha ha ha ha" loops. Its limit (2.4)
+# is made for Latin letters: normal text in these scripts already scores about 2.7.
+INDIC = {"hi", "ur", "bn", "mr", "ne", "sa", "pa", "gu", "ta", "te", "kn", "ml", "si", "as"}
+
+
+def _recognise(model, audio, language: str, seconds: int, on_progress) -> tuple[list, bool]:
+    """All segments, and whether some piece was cut off at the token limit."""
+    duration = len(audio) / SAMPLE_RATE
+    stream, _info = model.transcribe(
         audio,
         language=language,
         task="transcribe",
         beam_size=5,
-        # Short pieces: Whisper writes at most ~224 tokens per window, and scripts like
-        # Devanagari are token-heavy, so long pieces get cut off mid-sentence.
+        # Above 0.4 Whisper picks words almost at random.
+        temperature=[0.0, 0.2, 0.4],
+        compression_ratio_threshold=4.0 if language in INDIC else 2.4,
         vad_filter=True,
         vad_parameters={"min_silence_duration_ms": 300, "max_speech_duration_s": 12, "speech_pad_ms": 200},
-        chunk_length=15,
+        # Short pieces: scripts like Devanagari are token-heavy, so long ones hit the limit.
+        chunk_length=seconds,
         condition_on_previous_text=False,
     )
+    segments, tokens = [], {}
+    for s in stream:
+        segments.append(s)
+        tokens[s.seek] = tokens.get(s.seek, 0) + len(s.tokens)
+        on_progress(min(s.end, duration))
+    return segments, any(n >= TOKEN_LIMIT for n in tokens.values())
+
+
+def transcribe(model, audio, on_progress) -> tuple[list[tuple[float, float, str]], str]:
+    language = choose_language(model, audio)
+    segments, cut_off = _recognise(model, audio, language, 10, on_progress)
+    if cut_off:  # very fast speech: once more in shorter pieces
+        segments, _ = _recognise(model, audio, language, 6, on_progress)
     duration = len(audio) / SAMPLE_RATE
     lines = []
     for s in segments:
-        on_progress(min(s.end, duration))
         text = s.text.strip()
         if not text or s.start >= duration - 0.3:
             continue  # text invented after the audio ends
